@@ -1,6 +1,7 @@
 package com.assignment.social_guardrails_api.entity;
 
 import java.time.LocalDateTime;
+import java.util.UUID;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
@@ -33,6 +34,9 @@ public class Comment {
 
     @Column(nullable=false)
     private Long authorId;
+
+    @Column(name="reservation_id",unique=true)
+    private UUID reservationId;
 
     @Column(nullable=false, updatable=false, columnDefinition="TEXT")
     private String content;

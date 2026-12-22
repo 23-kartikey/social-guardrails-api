@@ -1,104 +1,97 @@
 package com.assignment.social_guardrails_api.service;
 
-import java.util.concurrent.TimeUnit;
-
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.stereotype.Service;
-
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicReference;
 import com.assignment.social_guardrails_api.dto.CommentRequest;
 import com.assignment.social_guardrails_api.dto.CommentResponse;
 import com.assignment.social_guardrails_api.entity.Comment;
 import com.assignment.social_guardrails_api.entity.Post;
 import com.assignment.social_guardrails_api.entity.User;
+import com.assignment.social_guardrails_api.exception.AuthorNotFoundException;
 import com.assignment.social_guardrails_api.exception.CommentDepthLimitReachedException;
 import com.assignment.social_guardrails_api.exception.PostNotFoundException;
+import com.assignment.social_guardrails_api.repository.BotRepository;
 import com.assignment.social_guardrails_api.repository.CommentRepository;
 import com.assignment.social_guardrails_api.repository.PostRepository;
 import com.assignment.social_guardrails_api.repository.UserRepository;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
 
 @Service
 public class CommentService {
-    
-    private final CommentRepository commRepo;
-    private final PostRepository postRepo;
-    private final UserRepository userRepo;
-    private final BotService botService;
-    private final ViralityService viralityService;
-    private final NotificationService notificationService;
-    private final StringRedisTemplate redisTemplate;
+    private static final Logger log=LoggerFactory.getLogger(CommentService.class);
+    private final CommentRepository comments;
+    private final PostRepository posts;
+    private final UserRepository users;
+    private final BotRepository bots;
+    private final CommentWriter writer;
+    private final BotGuardrailService guardrails;
+    private final ViralityService virality;
+    private final StringRedisTemplate redis;
+    private final MeterRegistry metrics;
 
-    public CommentService(CommentRepository commRepo, PostRepository postRepo, ViralityService viralityService, UserRepository userRepo, BotService botService, NotificationService notificationService, StringRedisTemplate redisTemplate){
-        this.commRepo=commRepo;
-        this.postRepo=postRepo;
-        this.userRepo=userRepo;
-        this.botService=botService;
-        this.viralityService=viralityService;
-        this.redisTemplate=redisTemplate;
-        this.notificationService=notificationService;
+    public CommentService(CommentRepository comments,PostRepository posts,UserRepository users,
+            BotRepository bots,CommentWriter writer,BotGuardrailService guardrails,
+            ViralityService virality,StringRedisTemplate redis,MeterRegistry metrics) {
+        this.comments=comments; this.posts=posts; this.users=users; this.bots=bots;
+        this.writer=writer; this.guardrails=guardrails; this.virality=virality;
+        this.redis=redis; this.metrics=metrics;
     }
 
-    public CommentResponse createComment(CommentRequest req, Long postId){
-        Comment comment=toComment(req, postId);
-        Post post=postRepo.findById(postId).orElseThrow(()->new PostNotFoundException(postId));
-        if(userRepo.existsById(req.getAuthorId())){
-            User user=userRepo.findById(req.getAuthorId()).get();
-            viralityService.increaseScore(postId, 50);
-            commRepo.save(comment);
-            redisTemplate.opsForValue()
-                    .set("user:"+post.getAuthorId()+":notif_cooldown", "1", 15, TimeUnit.MINUTES);
-            notificationService.sendNotification(user.getUsername()+" replied to your post");
-        }
-        else{
-            if(botService.canBotReply(postId) && botService.checkCooldown(comment.getAuthorId(), comment.getPost())){
-                viralityService.increaseScore(postId, 1);
-                commRepo.save(comment);
-                notificationService.handleNotification(post.getAuthorId(), botService.getName(comment.getAuthorId()) + " replied to your post");
-            }
-        }
-        return toCommentResponse(comment);
-    }
-
-    private CommentResponse toCommentResponse(Comment comment){
-        return new CommentResponse(comment.getId(), comment.getAuthorId(), comment.getContent());
-    }
-
-    private Comment toComment(CommentRequest req, Long postId){
-        Post post=postRepo.findById(postId).orElseThrow(()->new PostNotFoundException(postId));
+    public CommentResponse createComment(CommentRequest request,Long postId) {
+        if(request.getAuthorId()==null) throw new IllegalArgumentException("Author ID is required");
+        if(request.getContent()==null || request.getContent().isBlank())
+            throw new IllegalArgumentException("Comment content is required");
+        Post post=posts.findById(postId).orElseThrow(() -> new PostNotFoundException(postId));
+        User user=users.findById(request.getAuthorId()).orElse(null);
+        String name;
+        boolean bot=user==null;
+        if(bot) name=bots.findById(request.getAuthorId())
+            .orElseThrow(() -> new AuthorNotFoundException(request.getAuthorId())).getName();
+        else name=user.getUsername();
 
         Comment parent=null;
-        int newDepth=1;
-
-        if(req.getParentCommentId()!=null){
-            parent=commRepo.findById(req.getParentCommentId()).orElseThrow(()->new RuntimeException("Comment parent not found"));
+        int depth=1;
+        if(request.getParentCommentId()!=null) {
+            parent=comments.findById(request.getParentCommentId())
+                .orElseThrow(() -> new IllegalArgumentException("Parent comment not found"));
+            if(!parent.getPost().getId().equals(postId))
+                throw new IllegalArgumentException("Parent comment belongs to another post");
+            depth=parent.getDepthLevel()+1;
+            if(depth>20) throw new CommentDepthLimitReachedException();
         }
-        else{
-            return Comment.builder().authorId(req.getAuthorId()).content(req.getContent()).post(post).depthLevel(newDepth).build();
+        Comment comment=Comment.builder().authorId(request.getAuthorId()).content(request.getContent())
+            .post(post).parentComment(parent).depthLevel(depth).build();
+        AtomicReference<BotGuardrailService.Reservation> reserved=new AtomicReference<>();
+        Comment saved;
+        try {
+            saved=writer.write(comment,name+" replied to your post",bot,reserved);
+        } catch(RuntimeException failure) {
+            if(reserved.get()!=null) {
+                try { guardrails.compensate(reserved.get()); }
+                catch(RuntimeException compensationFailure) {
+                    failure.addSuppressed(compensationFailure);
+                    log.error("Bot reservation compensation failed: reservation={}",reserved.get().id(),compensationFailure);
+                }
+            }
+            throw failure;
         }
-        
-        if(!parent.getPost().getId().equals(postId)){
-            throw new RuntimeException("Invalid parent comment for this post");
+        if(bot) {
+            try { guardrails.finalizeReservation(reserved.get()); }
+            catch(RuntimeException failure) {
+                log.warn("Reservation finalization deferred: reservation={}",reserved.get().id(),failure);
+            }
+            metrics.counter("guardrail.bot.accepted").increment();
         }
-
-        String parentKey="comment:"+parent.getId()+":depth";
-        String depthStr=redisTemplate.opsForValue().get(parentKey);
-
-        int parentDepth;
-
-        if(depthStr!=null){
-            parentDepth=Integer.parseInt(depthStr);
+        try {
+            redis.opsForValue().set("user:"+post.getAuthorId()+":comment_cooldown","1",Duration.ofMinutes(30));
+            virality.increaseScore(postId,bot ? 1 : 50);
+        } catch(RuntimeException failure) {
+            log.warn("Post-commit Redis projection failed: comment={}",saved.getId(),failure);
         }
-        else{
-            parentDepth=parent.getDepthLevel();
-        }
-
-        newDepth=parentDepth+1;
-
-        if(newDepth>20){
-            throw new CommentDepthLimitReachedException();
-        }
-
-        return Comment.builder().authorId(req.getAuthorId()).content(req.getContent()).post(post).parentComment(parent).depthLevel(newDepth).build();
-
+        return new CommentResponse(saved.getId(),saved.getAuthorId(),saved.getContent());
     }
-
 }

@@ -3,14 +3,15 @@ spring:
     name: social-guardrails-api
 
   datasource:
-    url: jdbc:postgresql://localhost:5432/social_guardrails
-    username: postgres
-    password: postgres
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/social_guardrails}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:postgres}
     driver-class-name: org.postgresql.Driver
 
   jpa:
     hibernate:
-      ddl-auto: create 
+      ddl-auto: validate
+    open-in-view: false
     properties:
       hibernate:
         jdbc:
@@ -18,5 +19,45 @@ spring:
 
   data:
     redis:
-      host: localhost
-      port: 6379
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      database: ${REDIS_DATABASE:0}
+
+  flyway:
+    baseline-on-migrate: true
+    baseline-version: 1
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: when_authorized
+
+guardrails:
+  bot:
+    post-limit: 100
+    cooldown-ms: 600000
+    activity-limit: 30
+    activity-window-ms: 3600000
+
+demo:
+  seed-bots: ${SEED_DEMO_BOTS:false}
+  enabled: ${DEMO_ENABLED:false}
+  seed-data: ${SEED_DEMO_DATA:false}
+  bot-comment-delay-ms: 180000
+  batch-size: 10
+  scan-pages: 5
+  scan-page-size: 100
+
+notifications:
+  batch-delay-ms: 300000
+  batch-size: 100
+  visibility-ms: 60000
+  max-attempts: 5
+  outbox-batch-size: 100
+  outbox-max-attempts: 8
+  outbox-poll-ms: 5000
+  outbox-retention-days: 7

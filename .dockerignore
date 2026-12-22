@@ -1,0 +1,7 @@
+.git
+.idea
+.vscode
+.codex
+target
+*.log
+INTERVIEW_GUIDE.md
